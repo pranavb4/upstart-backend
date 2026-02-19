@@ -22,12 +22,25 @@ dotenv.config();
 const app = express();
 
 // Middleware
+const allowedOrigins = [
+  "http://localhost:3000",
+  "http://localhost:5173",
+  process.env.CLIENT_URL
+];
+
 app.use(cors({
-  origin: process.env.CLIENT_URL || 'http://localhost:3000',
+  origin: function (origin, callback) {
+    if (!origin || allowedOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error("Not allowed by CORS"));
+    }
+  },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
+
 app.use(express.json());
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 app.use(passport.initialize());
@@ -148,7 +161,7 @@ app.post('/api/auth/login', async (req, res) => {
 
     if (await bcrypt.compare(password, user.password)) {
       const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '30d' });
-      res.json({ token, user: { id: user._id, username: user.username, email: user.email, role: user.role } });
+      res.json({ token, user: { id: user._id, username: user.username, email: user.email, role: user.role, profileCompleted: user.profileCompleted, displayName: user.displayName || user.username } });
     } else {
       res.status(401).json({ message: 'Invalid credentials' });
     }
@@ -190,6 +203,18 @@ const storage = multer.diskStorage({
   filename: (req, file, cb) => cb(null, Date.now() + '-' + file.originalname)
 });
 const upload = multer({ storage });
+
+// Profile uploads multer config
+const profileStorage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, 'uploads/profiles/'),
+  filename: (req, file, cb) => cb(null, Date.now() + '-' + file.originalname)
+});
+const uploadProfile = multer({ storage: profileStorage });
+
+const profileDir = './uploads/profiles';
+if (!fs.existsSync(profileDir)) {
+  fs.mkdirSync(profileDir, { recursive: true });
+}
 
 // 5. Notes: Upload Route (Strict Metadata - )
 app.post('/api/notes', protect, upload.single('file'), async (req, res) => {
@@ -524,6 +549,176 @@ app.get('/api/activity', protect, async (req, res) => {
     res.status(500).json({ message: error.message });
   }
 });
+
+
+// ===== PROFILE COMPLETION ROUTES =====
+
+// 1. Get Profile Completion Status
+app.get('/api/users/profile-status', protect, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id).select('profileCompleted displayName username');
+    res.json({
+      profileCompleted: user.profileCompleted,
+      displayName: user.displayName || user.username
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// 2. Update Profile (Step-by-step data)
+app.put('/api/users/complete-profile', protect, async (req, res) => {
+  try {
+    const { 
+      displayName, 
+      gender, 
+      dateOfBirth, 
+      college, 
+      branch, 
+      semester, 
+      region 
+    } = req.body;
+
+    const user = await User.findById(req.user.id);
+
+    // Update only provided fields (allows partial updates)
+    if (displayName !== undefined) user.displayName = displayName;
+    if (gender !== undefined) user.gender = gender;
+    if (dateOfBirth !== undefined) user.dateOfBirth = dateOfBirth;
+    if (college !== undefined) user.college = college;
+    if (branch !== undefined) user.branch = branch;
+    if (semester !== undefined) user.semester = semester;
+    if (region !== undefined) user.region = region;
+
+    await user.save();
+
+    res.json({ 
+      message: 'Profile updated successfully',
+      user: {
+        displayName: user.displayName || user.username,
+        profileCompleted: user.profileCompleted
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// 3. Upload College ID
+app.post('/api/users/upload-college-id', protect, uploadProfile.single('collegeId'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ message: 'No file uploaded' });
+    }
+
+    const user = await User.findById(req.user.id);
+    user.collegeIdUrl = req.file.path;
+    await user.save();
+
+    res.json({ 
+      message: 'College ID uploaded successfully',
+      collegeIdUrl: req.file.path 
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// 4. Upload Profile Picture
+app.post('/api/users/upload-profile-picture', protect, uploadProfile.single('profilePicture'), async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ message: 'No file uploaded' });
+    }
+
+    const user = await User.findById(req.user.id);
+    user.profilePictureUrl = req.file.path;
+    await user.save();
+
+    res.json({ 
+      message: 'Profile picture uploaded successfully',
+      profilePictureUrl: req.file.path 
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// 5. Mark Profile as Completed
+app.put('/api/users/complete-onboarding', protect, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    user.profileCompleted = true;
+    await user.save();
+
+    res.json({ 
+      message: 'Profile completed successfully',
+      profileCompleted: true 
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// ===== UPDATE EXISTING LOGIN ROUTE =====
+// Modify your existing login route to include profileCompleted flag
+
+// Replace your login route with this updated version:
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body;
+    const user = await User.findOne({ email });
+
+    if (!user) return res.status(401).json({ message: 'Invalid credentials' });
+
+    if (user.isVerified === false) {
+      return res.status(403).json({ message: 'Account not verified. Please check your email.' });
+    }
+
+    if (await bcrypt.compare(password, user.password)) {
+      const token = jwt.sign({ id: user._id }, process.env.JWT_SECRET, { expiresIn: '30d' });
+      res.json({ 
+        token, 
+        user: { 
+          id: user._id, 
+          username: user.username, 
+          email: user.email, 
+          role: user.role,
+          // ===== ADD THESE FIELDS =====
+          profileCompleted: user.profileCompleted,
+          displayName: user.displayName || user.username
+          // ===========================
+        } 
+      });
+    } else {
+      res.status(401).json({ message: 'Invalid credentials' });
+    }
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// ===== UPDATE GOOGLE OAUTH CALLBACK =====
+// Also update the Google callback to include profileCompleted
+
+// Replace your existing Google callback with this:
+app.get('/api/auth/google/callback', 
+  passport.authenticate('google', { session: false, failureRedirect: '/login' }),
+  (req, res) => {
+    const token = jwt.sign({ id: req.user._id }, process.env.JWT_SECRET, { expiresIn: '30d' });
+    
+    res.redirect(`${process.env.CLIENT_URL}/google-success?token=${token}&user=${JSON.stringify({
+      id: req.user._id,
+      username: req.user.username,
+      role: req.user.role,
+      // ===== ADD THESE FIELDS =====
+      profileCompleted: req.user.profileCompleted,
+      displayName: req.user.displayName || req.user.username
+      // ===========================
+    })}`);
+  }
+);
+
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
